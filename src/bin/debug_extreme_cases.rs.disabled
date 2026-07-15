@@ -1,0 +1,177 @@
+use std::fs;
+use serde_json::{Value, from_str};
+use mymat::{Matrix, Vector, SolverOps, MatrixProps, DecompositionOps};
+use mymat::backends::cpu_single::{SolverOpsImpl, MatrixPropsImpl, DecompositionOpsImpl};
+
+#[derive(Debug)]
+struct TestCase {
+    id: String,
+    matrix: Matrix,
+    rhs: Vector,
+    expected: Vector,
+    matrix_type: String,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("🔍 极端误差案例专项调试");
+    println!("==================================================");
+
+    // 读取基准测试数据
+    let data = fs::read_to_string("benchmark_data/numpy_benchmarks.json")?;
+    let json: Value = from_str(&data)?;
+    
+    let solver = SolverOpsImpl;
+    
+    // 查找所有16x21的病态矩阵案例（这些产生最大误差）
+    let mut extreme_cases = Vec::new();
+    
+    if let Value::Object(cases) = &json {
+        for (case_id, case_data) in cases {
+            if let Value::Object(case_obj) = case_data {
+                if let (Some(matrix_data), Some(rhs_data), Some(solution_data)) = (
+                    case_obj.get("matrix").and_then(|v| v.as_array()),
+                    case_obj.get("rhs").and_then(|v| v.as_array()),
+                    case_obj.get("solution").and_then(|v| v.as_array())
+                ) {
+                    // 解析矩阵尺寸
+                    let rows = matrix_data.len();
+                    let cols = matrix_data[0].as_array().map(|arr| arr.len()).unwrap_or(0);
+                    
+                    // 筛选特定尺寸的病态矩阵
+                    if (rows == 16 && cols == 21) || case_id.contains("ill_conditioned") {
+                        let mut matrix = Matrix::new(rows, cols);
+                        let mut rhs = Vector::new(rows);
+                        let mut expected = Vector::new(cols);
+                        
+                        // 填充矩阵
+                        for (i, row) in matrix_data.iter().enumerate() {
+                            if let Some(row_array) = row.as_array() {
+                                for (j, val) in row_array.iter().enumerate() {
+                                    if let Some(f_val) = val.as_f64() {
+                                        matrix.set(i, j, f_val);
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // 填充右侧向量
+                        for (i, val) in rhs_data.iter().enumerate() {
+                            if let Some(f_val) = val.as_f64() {
+                                rhs.set(i, f_val);
+                            }
+                        }
+                        
+                        // 填充期望解
+                        for (i, val) in solution_data.iter().enumerate() {
+                            if let Some(f_val) = val.as_f64() {
+                                expected.set(i, f_val);
+                            }
+                        }
+                        
+                        let matrix_type = case_obj.get("matrix_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        
+                        extreme_cases.push(TestCase {
+                            id: case_id.clone(),
+                            matrix,
+                            rhs,
+                            expected,
+                            matrix_type,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    
+    println!("📋 找到 {} 个极端案例进行分析", extreme_cases.len());
+    
+    for (idx, test_case) in extreme_cases.iter().take(5).enumerate() {
+        println!("\n🎯 案例 {}: {} ({}x{}, 类型: {})", 
+                idx + 1, test_case.id, 
+                test_case.matrix.rows, test_case.matrix.cols,
+                test_case.matrix_type);
+        
+        // 计算矩阵性质
+        let cond_num = solver.condition_number(&test_case.matrix);
+        let rank = solver.robust_rank_detection(&test_case.matrix);
+        
+        println!("   条件数: {:.2e}", cond_num);
+        println!("   数值秩: {}", rank);
+        println!("   理论秩: {}", test_case.matrix.rows.min(test_case.matrix.cols));
+        
+        // 分析奇异值分布
+        let (_, sigma, _) = solver.svd(&test_case.matrix);
+        let mut singular_values = Vec::new();
+        for i in 0..sigma.rows.min(sigma.cols) {
+            singular_values.push(sigma.get(i, i));
+        }
+        singular_values.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        
+        println!("   奇异值 (前5个): {:?}", 
+                &singular_values[..singular_values.len().min(5)]);
+        println!("   奇异值 (后5个): {:?}", 
+                &singular_values[singular_values.len().saturating_sub(5)..]);
+        
+        // 测试不同求解方法
+        println!("\n🔬 测试不同求解方法:");
+        
+        // 1. 标准求解
+        let solution_standard = solver.solve(&test_case.matrix, &test_case.rhs);
+        let error_standard = compute_max_error(&solution_standard, &test_case.expected);
+        println!("   标准求解: 误差 {:.2e}", error_standard);
+        
+        // 2. 自适应SVD
+        let solution_adaptive = solver.svd_least_squares_adaptive(
+            &test_case.matrix, &test_case.rhs, None
+        );
+        let error_adaptive = compute_max_error(&solution_adaptive, &test_case.expected);
+        println!("   自适应SVD: 误差 {:.2e}", error_adaptive);
+        
+        // 3. 强制Tikhonov正则化
+        let solution_tikhonov = solver.tikhonov_regularized_solve(
+            &test_case.matrix, &test_case.rhs, None
+        );
+        let error_tikhonov = compute_max_error(&solution_tikhonov, &test_case.expected);
+        println!("   Tikhonov正则化: 误差 {:.2e}", error_tikhonov);
+        
+        // 4. 机器精度SVD
+        let solution_machine = solver.svd_least_squares_adaptive(
+            &test_case.matrix, &test_case.rhs, Some(-1.0)
+        );
+        let error_machine = compute_max_error(&solution_machine, &test_case.expected);
+        println!("   机器精度SVD: 误差 {:.2e}", error_machine);
+        
+        // 5. 更强正则化
+        let alpha = solver.select_tikhonov_parameter(&test_case.matrix, &test_case.rhs) * 1e3;
+        let solution_strong_reg = solver.tikhonov_regularized_solve(
+            &test_case.matrix, &test_case.rhs, Some(alpha)
+        );
+        let error_strong_reg = compute_max_error(&solution_strong_reg, &test_case.expected);
+        println!("   强正则化 (α={:.2e}): 误差 {:.2e}", alpha, error_strong_reg);
+        
+        println!("   ================================");
+    }
+    
+    Ok(())
+}
+
+fn compute_max_error(computed: &Vector, expected: &Vector) -> f64 {
+    let mut max_error: f64 = 0.0;
+    for i in 0..computed.len.min(expected.len) {
+        let error = (computed.get(i) - expected.get(i)).abs();
+        max_error = max_error.max(error);
+    }
+    max_error
+}
+
+// 实现SolverOpsImpl的额外方法供调试使用
+impl SolverOpsImpl {
+    fn svd(&self, a: &Matrix) -> (Matrix, Matrix, Matrix) {
+        use mymat::backends::cpu_single::{DecompositionOps, DecompositionOpsImpl};
+        let decomp = DecompositionOpsImpl;
+        decomp.svd(a)
+    }
+}
